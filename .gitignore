@@ -42,3 +42,4 @@ Thumbs.db
 
 # Artefatos de sessões de teste com playwright-cli
 .playwright-cli/
+backend/app/ml/artifacts/

@@ -92,7 +92,12 @@ def tune_and_evaluate(
     se o histórico for curto demais.
     """
     daily_df = daily_df.sort_values("ds").reset_index(drop=True)
-    span = (daily_df["ds"].max() - daily_df["ds"].min()).days
+    # O Prophet descarta dias com y nulo (ex.: censurados por ruptura), então o
+    # span precisa ser medido só sobre os dias com valor observado.
+    observed = daily_df.loc[daily_df["y"].notna(), "ds"]
+    if observed.empty:
+        return None
+    span = (observed.max() - observed.min()).days
     if span < initial_days + horizon_days:
         return None
 
@@ -102,13 +107,17 @@ def tune_and_evaluate(
         params = dict(zip(keys, values))
         model = _build_model(holidays_df, seasonality_mode, **params)
         model.fit(daily_df[["ds", "y"]])
-        cv = cross_validation(
-            model,
-            initial=f"{initial_days} days",
-            period=f"{period_days} days",
-            horizon=f"{horizon_days} days",
-            disable_tqdm=True,
-        )
+        try:
+            cv = cross_validation(
+                model,
+                initial=f"{initial_days} days",
+                period=f"{period_days} days",
+                horizon=f"{horizon_days} days",
+                disable_tqdm=True,
+            )
+        except ValueError:
+            # Histórico insuficiente para gerar janelas de validação.
+            return None
         metrics = error_metrics(cv["y"].to_numpy(), np.clip(cv["yhat"].to_numpy(), 0, None))
         metrics["n_test"] = int(cv["y"].notna().sum())
         score = metrics["wape"] if not np.isnan(metrics["wape"]) else metrics["mae"]
