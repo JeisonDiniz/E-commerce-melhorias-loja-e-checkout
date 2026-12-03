@@ -363,6 +363,7 @@ async def persist_results(
     horizon = settings.ML_RESTOCK_HORIZON_DAYS
 
     suggestion_rows, updated = [], 0
+    needed_variants: set[str] = set()
     for _, r in restock_df.iterrows():
         variant_id = str(r["variant_id"])
         if variant_id not in stock.index:
@@ -385,11 +386,12 @@ async def persist_results(
         )
         if not decision.should_restock:
             continue
+        needed_variants.add(variant_id)
 
         source = r["forecast_source"]
         notes = (
             f"Previsão usada: {source}"
-            + (f" (fator Prophet/RF {float(r['scale_factor']):.2f})" if source == "prophet+rf" else "")
+            + (f" (fator Prophet/RF {float(r['scale_factor']):.2f})" if source.startswith("prophet+rf") else "")
             + f"; horizonte {horizon}d, lead time {lead_time}d, nível de serviço {settings.ML_RESTOCK_SERVICE_LEVEL:.0%}."
         )
         values = {
@@ -421,14 +423,22 @@ async def persist_results(
 
     if suggestion_rows:
         await session.execute(insert(RestockSuggestion), suggestion_rows)
+
+    # Pendentes de treinos anteriores que a previsão atual já não justifica
+    # são removidas: ninguém as revisou ainda (nenhuma decisão humana se
+    # perde) e, se ficassem, o gestor poderia aprovar uma compra obsoleta.
+    # Aprovadas/rejeitadas nunca são tocadas.
+    stale = [s for v, s in pending_by_variant.items() if v not in needed_variants]
+    for suggestion in stale:
+        await session.delete(suggestion)
     await session.commit()
 
     await invalidate_prediction_cache()
 
     print(f"\n{len(prophet_rows)} previsões Prophet + {len(rf_prediction_rows)} previsões Random Forest gravadas.")
     print(
-        f"{len(suggestion_rows)} sugestões de reposição criadas e {updated} pendentes atualizadas "
-        "(status: pendente, aguardando aprovação humana)."
+        f"{len(suggestion_rows)} sugestões de reposição criadas, {updated} pendentes atualizadas e "
+        f"{len(stale)} pendentes obsoletas removidas (status: pendente, aguardando aprovação humana)."
     )
 
 
@@ -465,6 +475,12 @@ async def main(source: str, forecast_periods: int) -> None:
         movements = await features.load_stock_movements_from_db(session)
         stockout_days = features.build_stockout_days(movements, df["sale_date"].max())
         print(f"{len(stockout_days):,} dias variante×data com ruptura de estoque identificados.")
+        inconsistent = stockout_days.attrs.get("inconsistent_variants", 0)
+        if inconsistent:
+            print(
+                f"Aviso: {inconsistent} variantes com livro-razão de estoque inconsistente (saldo reconstruído "
+                "negativo) ficaram sem tratamento de ruptura."
+            )
 
     print(f"{len(df):,} registros de venda carregados ({df['sale_date'].min().date()} a {df['sale_date'].max().date()})\n")
 

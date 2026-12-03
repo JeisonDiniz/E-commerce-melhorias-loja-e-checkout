@@ -7,9 +7,17 @@ são PURAS (sem banco, sem I/O) para serem testáveis isoladamente — o
 
     demanda_diaria     = previsão do período / dias do período
     estoque_seguranca  = z * sigma_demanda_diaria * sqrt(lead_time_dias)
-    ponto_pedido       = demanda_diaria * lead_time_dias + estoque_seguranca
+    ponto_pedido       = max(demanda_diaria * lead_time_dias + estoque_seguranca, min_quantity)
+    nivel_alvo         = max(demanda_diaria * (lead_time_dias + dias_periodo) + estoque_seguranca, min_quantity),
+                         limitado a max_quantity
     posicao_estoque    = estoque_atual + em_transito - reservado
-    se posicao_estoque <= ponto_pedido: sugerir (max_quantity - posicao_estoque), mínimo 1
+    se posicao_estoque <= ponto_pedido: sugerir (nivel_alvo - posicao_estoque), mínimo 1
+
+O nível-alvo cobre o prazo do fornecedor + o período de revisão: compra o
+que a previsão diz que vai vender até a próxima revisão. A versão anterior
+completava SEMPRE até `max_quantity`, o que sugeria ~200 unidades mesmo com
+demanda prevista zero (estoque parado). Com demanda zero, o alvo cai para o
+`min_quantity` cadastrado pelo gestor.
 
 Lembrete da regra de negócio: o resultado é apenas uma SUGESTÃO (nasce
 `pendente`); a decisão de compra é sempre do gestor humano.
@@ -103,9 +111,13 @@ def compute_restock(
 
     suggested = 0
     if stock_position <= reorder_point:
-        # Repõe até o máximo cadastrado; se o máximo já está abaixo do ponto
-        # de pedido (cadastro desatualizado), sobe até cobrir o ponto de pedido.
-        target = max(max_quantity, math.ceil(reorder_point))
+        # Repõe até cobrir lead time + período de revisão (nunca abaixo do
+        # mínimo cadastrado). O máximo cadastrado limita o alvo; se ele já
+        # está abaixo do ponto de pedido (cadastro desatualizado), o limite
+        # sobe até cobrir o ponto de pedido.
+        order_up_to = max(daily_demand * (lead_time_days + period_days) + safety_stock, float(min_quantity))
+        cap = max(float(max_quantity), reorder_point)
+        target = min(order_up_to, cap)
         suggested = max(1, math.ceil(target - stock_position))
 
     return RestockDecision(
@@ -122,7 +134,12 @@ def compute_restock(
     )
 
 
-def reconcile_top_down(variant_df: pd.DataFrame, category_totals: dict[str, float]) -> pd.DataFrame:
+def reconcile_top_down(
+    variant_df: pd.DataFrame,
+    category_totals: dict[str, float],
+    min_factor: float = 0.5,
+    max_factor: float = 2.0,
+) -> pd.DataFrame:
     """
     Reconciliação top-down Prophet → Random Forest.
 
@@ -133,9 +150,15 @@ def reconcile_top_down(variant_df: pd.DataFrame, category_totals: dict[str, floa
     Prophet (inverno, Black Friday, Natal) chega à sugestão por SKU, e o RF
     continua decidindo QUAIS variantes vendem mais.
 
+    O fator Prophet/RF é limitado a [`min_factor`, `max_factor`]: se os dois
+    modelos discordam mais que isso, um deles está errado (ex.: Prophet
+    extrapolando uma tendência) e a reconciliação não pode zerar ou
+    multiplicar por dezenas a demanda de uma categoria inteira.
+
     Retorna uma cópia com `reconciled_quantity`, `scale_factor` e
-    `forecast_source` ("prophet+rf" ou "rf" quando não há total do Prophet
-    ou a soma do RF na categoria é zero — nesse caso mantém o RF).
+    `forecast_source` ("prophet+rf", "prophet+rf:limitado" quando o fator
+    bateu no limite, ou "rf" quando não há total do Prophet ou a soma do RF
+    na categoria é zero — nesse caso mantém o RF).
     """
     out = variant_df.copy()
     out["reconciled_quantity"] = out["predicted_quantity"].astype(float)
@@ -150,10 +173,11 @@ def reconcile_top_down(variant_df: pd.DataFrame, category_totals: dict[str, floa
         mask = out["category_id"] == category_id
         if rf_total <= 0:
             continue
-        factor = float(total) / rf_total
+        raw_factor = float(total) / rf_total
+        factor = min(max(raw_factor, min_factor), max_factor)
         out.loc[mask, "reconciled_quantity"] = out.loc[mask, "predicted_quantity"].astype(float) * factor
         out.loc[mask, "scale_factor"] = factor
-        out.loc[mask, "forecast_source"] = "prophet+rf"
+        out.loc[mask, "forecast_source"] = "prophet+rf" if factor == raw_factor else "prophet+rf:limitado"
     return out
 
 

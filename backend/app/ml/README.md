@@ -56,8 +56,12 @@ gráfico. Agora a reposição usa os dois (reconciliação **top-down**):
    RF. Assim a sazonalidade do Prophet (inverno, Black Friday, Natal) chega à
    sugestão por SKU, e o RF continua decidindo quais variantes vendem mais.
    Sem previsão do Prophet para a categoria (ou com RF zerado), fica o RF.
+   O fator Prophet/RF é limitado a **[0,5; 2,0]**: se os modelos discordam
+   mais que isso, um deles está errado, e a reconciliação não pode zerar nem
+   multiplicar por dezenas a demanda de uma categoria inteira.
 4. O campo `notes` da sugestão registra qual previsão foi usada
-   (`prophet+rf` com o fator aplicado, `rf` ou `fallback:*`).
+   (`prophet+rf` com o fator aplicado, `prophet+rf:limitado` quando o fator
+   bateu no limite, `rf` ou `fallback:*`).
 
 Variantes ativas **sem histórico** recebem a mediana da demanda das variantes
 da mesma categoria+tamanho (senão da categoria, senão `min_quantity`).
@@ -70,9 +74,19 @@ Substitui a regra antiga `previsto × 1,3` (`restock_policy.py`):
 demanda_diaria     = previsão do horizonte / dias do horizonte
 estoque_seguranca  = z × sigma_demanda_diaria × √lead_time
 ponto_pedido       = max(demanda_diaria × lead_time + estoque_seguranca, min_quantity)
+nivel_alvo         = max(demanda_diaria × (lead_time + horizonte) + estoque_seguranca, min_quantity),
+                     limitado a max_quantity
 posicao_estoque    = estoque_atual + em_transito − reservado
-se posicao_estoque ≤ ponto_pedido → sugerir max_quantity − posicao_estoque (mínimo 1)
+se posicao_estoque ≤ ponto_pedido → sugerir nivel_alvo − posicao_estoque (mínimo 1)
 ```
+
+- O nível-alvo compra o que a previsão diz que vai vender até a próxima
+  revisão (prazo do fornecedor + horizonte). A versão anterior completava
+  sempre até `max_quantity`, o que sugeria ~200 unidades mesmo com demanda
+  prevista zero (estoque parado). Com demanda zero, o alvo é o `min_quantity`.
+- Sugestões `pendente` de treinos anteriores que a previsão atual não
+  justifica mais são removidas a cada treino (ninguém as revisou ainda);
+  `aprovada`/`rejeitada` nunca são alteradas.
 
 - `lead_time` (`ML_RESTOCK_LEAD_TIME_DAYS`, padrão 15) e nível de serviço
   (`ML_RESTOCK_SERVICE_LEVEL`, padrão 95% → z ≈ 1,65) vêm de `app/core/config.py`.
@@ -99,6 +113,19 @@ Dias com saldo zero viram `y = NaN` no Prophet quando as variantes zeradas
 somam ≥ 30% da demanda da categoria, e meses com ≥
 `ML_STOCKOUT_MIN_DAYS_PER_MONTH` dias zerados saem do treino do RF. No modo
 `--source csv` não há movimentações, e esse passo é pulado.
+
+Se o saldo reconstruído de uma variante fica **negativo** em algum dia, o
+livro-razão dela está incompleto (estoque inicial não lançado, ajustes sem
+valor anterior) e não dá para saber quando ela realmente zerou: a variante
+fica **sem** tratamento de ruptura, e o treino avisa quantas foram. Antes
+disso, esses saldos negativos contavam como ruptura — nos dados de
+demonstração, 92% dos dias variante×data viravam "ruptura" (inclusive dias
+com venda), o Prophet treinava com ~1/3 da série e chegava a prever 0 para
+Calças e 55× o real para Cintos.
+
+> Nos dados de demonstração, o estoque atual de `seed_database` é sorteado
+> independentemente do histórico de movimentações, então quase todas as
+> variantes caem nesse caso e o tratamento de ruptura fica inativo.
 
 ## Métricas e critérios de aceitação
 

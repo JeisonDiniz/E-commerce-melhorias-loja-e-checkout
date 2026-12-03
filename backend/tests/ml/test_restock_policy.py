@@ -17,7 +17,8 @@ def test_ponto_de_pedido_e_sugestao():
     assert d.daily_demand == pytest.approx(1.0)
     assert d.reorder_point == pytest.approx(15.0)
     assert d.should_restock
-    assert d.suggested_quantity == 40  # max_quantity - posição
+    # alvo = demanda diária * (lead time 15 + período 30) = 45 → 45 - 10
+    assert d.suggested_quantity == 35
     assert d.days_of_coverage == pytest.approx(10.0)
 
 
@@ -55,7 +56,30 @@ def test_min_quantity_e_piso_do_ponto_de_pedido():
         current_stock=3, min_quantity=5, max_quantity=20,
     )
     assert d.reorder_point == 5
-    assert d.suggested_quantity == 17
+    # demanda zero: repõe só até o mínimo cadastrado, não até o máximo (20)
+    assert d.suggested_quantity == 2
+
+
+def test_demanda_zero_nao_completa_ate_o_maximo():
+    # caso real do painel: demanda prevista 0, estoque 2, mínimo 15, máximo 200
+    d = rp.compute_restock(
+        forecast_demand=0, period_days=30, sigma_period=0, lead_time_days=15, z=1.65,
+        current_stock=2, min_quantity=15, max_quantity=200,
+    )
+    assert d.suggested_quantity == 13  # antes: 198
+
+
+def test_alvo_cobre_lead_time_mais_periodo_e_respeita_o_maximo():
+    d = rp.compute_restock(
+        forecast_demand=26, period_days=30, sigma_period=0, lead_time_days=15, z=1.65,
+        current_stock=2, min_quantity=15, max_quantity=200,
+    )
+    assert d.suggested_quantity == 37  # ceil(26/30 * 45) - 2
+    alto = rp.compute_restock(
+        forecast_demand=600, period_days=30, sigma_period=0, lead_time_days=15, z=1.65,
+        current_stock=0, min_quantity=15, max_quantity=200,
+    )
+    assert alto.suggested_quantity == 300  # máximo (200) < ponto de pedido (300): sobe até o ponto de pedido
 
 
 def test_sigma_do_intervalo_com_fallback_poisson():
@@ -76,6 +100,19 @@ def test_reconciliacao_top_down_preserva_proporcao():
     # categoria sem total do Prophet mantém o RF
     assert out.loc["c", "reconciled_quantity"] == pytest.approx(5.0)
     assert out.loc["c", "forecast_source"] == "rf"
+
+
+def test_reconciliacao_limita_fator_extremo():
+    rf = pd.DataFrame({
+        "variant_id": ["a", "b"],
+        "category_id": ["calcas", "cintos"],
+        "predicted_quantity": [20.0, 10.0],
+    })
+    # Prophet zerado e Prophet 55x maior: o fator fica preso em [0.5, 2]
+    out = rp.reconcile_top_down(rf, {"calcas": 0.0, "cintos": 550.0}).set_index("variant_id")
+    assert out.loc["a", "reconciled_quantity"] == pytest.approx(10.0)
+    assert out.loc["b", "reconciled_quantity"] == pytest.approx(20.0)
+    assert out.loc["a", "forecast_source"] == "prophet+rf:limitado"
 
 
 def test_reconciliacao_com_rf_zerado_mantem_rf():

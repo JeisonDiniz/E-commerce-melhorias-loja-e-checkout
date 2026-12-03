@@ -237,23 +237,40 @@ def build_stockout_days(movements: pd.DataFrame, end_date: pd.Timestamp) -> pd.D
     anterior não fica registrado, então ajustes entram com efeito 0 — uma
     aproximação documentada.
 
-    Retorna (variant_id, date) dos dias com saldo <= 0.
+    Saldo NEGATIVO é fisicamente impossível: significa que o livro-razão
+    está incompleto (estoque inicial não lançado, ajustes sem valor
+    anterior...) e o saldo reconstruído fica deslocado por um valor
+    desconhecido. Nesses casos não dá para saber quando a variante de fato
+    zerou, então ela é ignorada (nenhum dia censurado) em vez de ter quase
+    todo o histórico marcado como ruptura — o que apagava a maior parte da
+    série do Prophet e distorcia a previsão. A quantidade de variantes
+    ignoradas fica em `attrs["inconsistent_variants"]` do resultado.
+
+    Retorna (variant_id, date) dos dias com saldo == 0.
     """
     if movements.empty:
-        return pd.DataFrame(columns=["variant_id", "date"])
+        result = pd.DataFrame(columns=["variant_id", "date"])
+        result.attrs["inconsistent_variants"] = 0
+        return result
 
     sign = movements["movement_type"].map({"entrada": 1, "devolucao": 1, "saida": -1}).fillna(0)
     movements = movements.assign(effect=sign * movements["quantity"])
 
     out = []
+    inconsistent = 0
     for variant_id, group in movements.groupby("variant_id"):
         days = pd.date_range(group["movement_date"].min(), end_date, freq="D")
         daily_effect = group.groupby("movement_date")["effect"].sum().reindex(days, fill_value=0)
         current = float(group["current_quantity"].fillna(0).iloc[0])
         after = daily_effect[::-1].cumsum()[::-1].shift(-1, fill_value=0)
         balance = current - after
+        if (balance < 0).any():
+            inconsistent += 1
+            continue
         out.extend((variant_id, d) for d in balance[balance <= 0].index)
-    return pd.DataFrame(out, columns=["variant_id", "date"])
+    result = pd.DataFrame(out, columns=["variant_id", "date"])
+    result.attrs["inconsistent_variants"] = inconsistent
+    return result
 
 
 def censor_category_series(

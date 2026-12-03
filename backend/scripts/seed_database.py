@@ -376,7 +376,7 @@ async def seed_price_logs(
                 "old_price": old_price,
                 "new_price": new_price,
                 "changed_by": manager_id,
-                "changed_at": pd.Timestamp.now() - pd.Timedelta(days=270),
+                "changed_at": (pd.Timestamp.now() - pd.Timedelta(days=270)).to_pydatetime(),
             }
         )
     await _execute_chunked(session, PriceLog.__table__, rows)

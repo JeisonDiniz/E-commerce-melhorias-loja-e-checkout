@@ -94,6 +94,22 @@ def test_ruptura_reconstruida_a_partir_do_saldo_atual():
     assert set(days["date"]) == {pd.Timestamp("2025-01-02"), pd.Timestamp("2025-01-03")}
 
 
+def test_ruptura_ignora_variante_com_saldo_reconstruido_negativo():
+    # B recebeu 30 e hoje tem só 5, mas não há saídas registradas: andando
+    # para trás, o saldo antes da entrada seria -25 (livro-razão incompleto),
+    # então não dá para inferir quando a variante zerou.
+    movements = pd.DataFrame({
+        "variant_id": ["A", "A", "B", "B"],
+        "movement_type": ["saida", "entrada", "saida", "entrada"],
+        "quantity": [5, 10, 1, 30],
+        "movement_date": pd.to_datetime(["2025-01-02", "2025-01-04", "2025-01-01", "2025-01-04"]),
+        "current_quantity": [10, 10, 5, 5],
+    })
+    days = features.build_stockout_days(movements, pd.Timestamp("2025-01-05"))
+    assert set(days["variant_id"]) == {"A"}
+    assert days.attrs["inconsistent_variants"] == 1
+
+
 def test_censura_marca_nan_no_prophet():
     sales = _sales([("A", "cat", "2025-01-01", 9), ("B", "cat", "2025-01-01", 1)])
     series = {"cat": pd.DataFrame({"ds": pd.date_range("2025-01-01", periods=3), "y": [10.0, 0.0, 5.0]})}
